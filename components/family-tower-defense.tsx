@@ -119,7 +119,8 @@ export default function FamilyTowerDefense() {
     const wave = waveInfo.currentWave
     const centerRow = Math.floor(GRID_ROWS / 2)
 
-    const hpMultiplier = 1 + (wave - 1) * 0.6 // HP tang 60% moi wave
+    // Make boss HP scale exponentially per wave and be tougher (3x)
+    const hpMultiplier = Math.pow(2, wave - 1) * 3 // HP doubles each wave, boss also x3
     const speedMultiplier = 1 + (wave - 1) * 0.15 // Speed tang 15% moi wave
     const damageMultiplier = 1 + (wave - 1) * 0.4 // Damage tang 40% moi wave
 
@@ -162,13 +163,20 @@ export default function FamilyTowerDefense() {
 
     const row = spawnRows[Math.floor(Math.random() * spawnRows.length)]
 
-    const hpMultiplier = 1 + (wave - 1) * 0.3 // HP tang 30% moi wave
+    // Normal enemies: HP doubles each wave (2^(wave-1)). Elite will be x3 on top of this.
+    const hpMultiplier = Math.pow(2, wave - 1)
     const speedMultiplier = 1 + (wave - 1) * 0.12 // Speed tang 12% moi wave
     const damageMultiplier = 1 + (wave - 1) * 0.25 // Damage tang 25% moi wave
 
-    const isElite = wave >= 2 && Math.random() < 0.12
-    // Elite do damage lower at early waves and scale up with wave number
-    const eliteDamageMul = Math.min(1.8, 0.6 + 0.15 * (wave - 1))
+    // Elite spawn chance: base chance increases when boss is present
+    const baseEliteChance = 0.12
+    const bossBonus = waveInfo.bossSpawned ? 0.25 : 0
+    const waveBonus = wave >= 3 ? 0.02 * (wave - 2) : 0
+    const eliteChance = wave >= 2 ? Math.min(0.8, baseEliteChance + bossBonus + waveBonus) : 0
+    const isElite = Math.random() < eliteChance
+    // Make elite damage lower overall and scale more gently with wave
+    // Start at 0.5x damage and increase by 0.1 per wave, cap at 1.2x
+    const eliteDamageMul = Math.min(1.2, 0.5 + 0.1 * (wave - 1))
     const newEnemy: Enemy = {
       id: enemyIdRef.current++,
       type,
@@ -508,97 +516,96 @@ export default function FamilyTowerDefense() {
         })
       })
 
-      // Update projectiles
+      // Update projectiles — single-hit behavior: remove projectile after it hits one target
       setProjectiles((prev) => {
-        return prev
-          .map((proj) => {
-            const newX = proj.x + proj.dirX * proj.speed
-            const newY = proj.y + proj.dirY * proj.speed
+        const next: (Projectile | null)[] = prev.map((proj) => {
+          const newX = proj.x + proj.dirX * proj.speed
+          const newY = proj.y + proj.dirY * proj.speed
 
-            // Enemy shot: check towers
-            if (proj.isEnemyShot) {
-              setTowers((currentTowers) => {
-                let hit = false
-                const newTowers = currentTowers
-                  .map((t) => {
-                    if (
-                      t.row === proj.row &&
-                      Math.abs(t.x - newX) < 30 &&
-                      Math.abs(t.y - newY) < 30
-                    ) {
-                      hit = true
-                      createParticles(t.x, t.y, "#EF4444", 6)
-                      return { ...t, hp: t.hp - proj.damage }
-                    }
-                    return t
-                  })
-                  .filter((t) => t.hp > 0)
-
-                // If hit, we could remove the projectile later by filtering
-                return newTowers
+          // Enemy shot: check towers (single target) using latest towers state
+          if (proj.isEnemyShot) {
+            let didHit = false
+            setTowers((currentTowers) => {
+              const newTowers = currentTowers.map((t) => {
+                if (didHit) return t
+                if (t.row === proj.row && Math.abs(t.x - newX) < 30 && Math.abs(t.y - newY) < 30) {
+                  didHit = true
+                  createParticles(t.x, t.y, "#EF4444", 6)
+                  return { ...t, hp: t.hp - proj.damage }
+                }
+                return t
+              }).filter((t) => t.hp > 0)
+              return newTowers
+            })
+            if (didHit) return null
+          } else {
+            // Friendly shot: check first enemy collision and remove projectile after hit using latest enemies state
+            let didHit = false
+            setEnemies((currentEnemies) => {
+              let hitEnemyId: number | null = null
+              let hitEnemyPos: { x: number; y: number } | null = null
+              const updated = currentEnemies.map((enemy) => {
+                if (didHit) return enemy
+                const canHit = enemy.isBoss && enemy.affectedRows ? enemy.affectedRows.includes(proj.row) : enemy.row === proj.row
+                if (!canHit) return enemy
+                const xOk = Math.abs(enemy.x - newX) < (enemy.isBoss ? 60 : 30)
+                const yOk = Math.abs(enemy.y - newY) < (enemy.isBoss ? 80 : 30)
+                if (xOk && yOk) {
+                  didHit = true
+                  hitEnemyId = enemy.id
+                  hitEnemyPos = { x: enemy.x, y: enemy.y }
+                  const multiplier = enemy.isBoss ? 1.0 : getDamageMultiplier(proj.type, enemy.type)
+                  const damage = proj.damage * multiplier
+                  const newHp = enemy.hp - damage
+                  // Side-effects handled below after mapping
+                  return { ...enemy, hp: newHp }
+                }
+                return enemy
               })
-            } else {
-              // Friendly shot: hit enemies
-              setEnemies((currentEnemies) => {
-                let updated = false
-                const newEnemies = currentEnemies.map((enemy) => {
-                  const canHit =
-                    enemy.isBoss && enemy.affectedRows ? enemy.affectedRows.includes(proj.row) : enemy.row === proj.row
 
-                  if (
-                    canHit &&
-                    !proj.hitEnemies.has(enemy.id) &&
-                    Math.abs(enemy.x - newX) < (enemy.isBoss ? 60 : 30) &&
-                    Math.abs(enemy.y - newY) < (enemy.isBoss ? 80 : 30)
-                  ) {
-                    const multiplier = enemy.isBoss ? 1.0 : getDamageMultiplier(proj.type, enemy.type)
-                    const damage = proj.damage * multiplier
-
-                    proj.hitEnemies.add(enemy.id)
-                    updated = true
-
-                    createParticles(enemy.x, enemy.y, TOWER_INFO[proj.type].color, 5)
-
-                    const newHp = enemy.hp - damage
-                    if (newHp <= 0) {
-                      const scoreGain = enemy.isBoss ? 500 * waveInfo.currentWave : 100
-                      setScore((s) => s + scoreGain)
-                      createParticles(enemy.x, enemy.y, enemy.isBoss ? BOSS_INFO.color : ENEMY_INFO[enemy.type].color, 25)
-
-                      if (enemy.isBoss) {
-                        setWaveInfo((prev) => ({ ...prev, bossKilled: true }))
-                        setMessage(`BOSS WAVE ${waveInfo.currentWave} DA BI TIEU DIET!`)
-                        setTimeout(() => {
-                          setShowWaveComplete(true)
-                          setGameState("paused")
-                        }, 1000)
-                      }
-
-                      // If elite, award coin
-                      if (enemy.isElite && enemy.coinDrop) {
-                        setCoins((c) => c + (enemy.coinDrop || 0))
-                      }
+              if (didHit && hitEnemyId !== null) {
+                const hitEnemy = currentEnemies.find((e) => e.id === hitEnemyId)
+                if (hitEnemy) {
+                  const newHp = updated.find((e) => e.id === hitEnemyId)?.hp ?? hitEnemy.hp
+                  if (newHp <= 0) {
+                    const scoreGain = hitEnemy.isBoss ? 500 * waveInfo.currentWave : 100
+                    setScore((s) => s + scoreGain)
+                    createParticles(hitEnemy.x, hitEnemy.y, hitEnemy.isBoss ? BOSS_INFO.color : ENEMY_INFO[hitEnemy.type].color, 25)
+                    if (hitEnemy.isBoss) {
+                      setWaveInfo((prev) => ({ ...prev, bossKilled: true }))
+                      setMessage(`BOSS WAVE ${waveInfo.currentWave} DA BI TIEU DIET!`)
+                      setTimeout(() => {
+                        setShowWaveComplete(true)
+                        setGameState("paused")
+                      }, 1000)
                     }
-
-                    return { ...enemy, hp: newHp }
+                    if (hitEnemy.isElite && hitEnemy.coinDrop) {
+                      setCoins((c) => c + (hitEnemy.coinDrop || 0))
+                    }
                   }
-                  return enemy
-                })
+                  if (hitEnemyPos) createParticles(hitEnemyPos.x, hitEnemyPos.y, TOWER_INFO[proj.type].color, 5)
+                }
+                return updated.filter((e) => e.hp > 0)
+              }
 
-                return updated ? newEnemies.filter((e) => e.hp > 0) : currentEnemies
-              })
-            }
+              return currentEnemies
+            })
 
-            const newTrail = [...proj.trail, { x: proj.x, y: proj.y }].slice(-12)
+            if (didHit) return null
+          }
 
-            return {
-              ...proj,
-              x: newX,
-              y: newY,
-              trail: newTrail,
-            }
-          })
-          .filter((p) => p.x > 0 && p.x < CANVAS_WIDTH + 50)
+          const newTrail = [...proj.trail, { x: proj.x, y: proj.y }].slice(-12)
+
+          return {
+            ...proj,
+            x: newX,
+            y: newY,
+            trail: newTrail,
+          }
+        })
+
+        // Filter out removed/null projectiles and those out of bounds
+        return next.filter((p): p is Projectile => p !== null && p.x > 0 && p.x < CANVAS_WIDTH + 50)
       })
 
       if (happiness <= 0) {
