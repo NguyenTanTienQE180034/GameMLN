@@ -165,6 +165,22 @@ export function drawTower(ctx: CanvasRenderingContext2D, tower: Tower, time: num
   const hpColor = hpPercent > 0.5 ? "#22C55E" : hpPercent > 0.25 ? "#F59E0B" : "#EF4444"
   ctx.fillStyle = hpColor
   ctx.fillRect(x - barWidth / 2, y + 26, barWidth * hpPercent, barHeight)
+
+  // Draw upgrade icon at top-right of tower
+  const ux = x + 28
+  const uy = y - 28
+  ctx.beginPath()
+  ctx.fillStyle = "#ffffff"
+  ctx.strokeStyle = "#00000066"
+  ctx.lineWidth = 1
+  ctx.roundRect(ux - 12, uy - 12, 24, 24, 6)
+  ctx.fill()
+  ctx.stroke()
+  ctx.fillStyle = "#333"
+  ctx.font = "14px sans-serif"
+  ctx.textAlign = "center"
+  ctx.textBaseline = "middle"
+  ctx.fillText("🔧", ux, uy + 1)
 }
 
 export function drawEnemy(ctx: CanvasRenderingContext2D, enemy: Enemy, time: number) {
@@ -252,6 +268,14 @@ export function drawEnemy(ctx: CanvasRenderingContext2D, enemy: Enemy, time: num
   }
 
   ctx.restore()
+
+  // Draw ELITE label for elite enemies (non-boss)
+  if (!isBoss && (enemy as any).isElite) {
+    ctx.fillStyle = "#FF4D4F"
+    ctx.font = "bold 12px sans-serif"
+    ctx.textAlign = "center"
+    ctx.fillText("ELITE", x, y - (isBoss ? 100 : 48))
+  }
 
   // HP bar - lon hon cho boss
   const hpPercent = enemy.hp / enemy.maxHp

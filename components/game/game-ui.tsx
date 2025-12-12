@@ -14,11 +14,12 @@ import { getElementSymbol, getEnemyFace } from "./utils"
 interface StatsBarProps {
   happiness: number
   score: number
+  coins?: number
   cooldown: number
   waveInfo: WaveInfo
 }
 
-export function StatsBar({ happiness, score, cooldown, waveInfo }: StatsBarProps) {
+export function StatsBar({ happiness, score, cooldown, waveInfo, coins = 0 }: StatsBarProps) {
   return (
     <div className="flex flex-wrap items-center gap-4 bg-white/95 backdrop-blur rounded-2xl p-4 shadow-xl border border-white/20">
       <div className="flex items-center gap-3">
@@ -45,6 +46,10 @@ export function StatsBar({ happiness, score, cooldown, waveInfo }: StatsBarProps
       <Badge variant="outline" className="text-base px-4 py-1.5 border-amber-400 text-amber-600">
         <Sparkles className="w-4 h-4 mr-1" />
         {score} diem
+      </Badge>
+      <Badge className="text-base px-4 py-1.5 bg-yellow-400 hover:bg-yellow-400">
+        <Zap className="w-4 h-4 mr-1" />
+        {coins} xu
       </Badge>
       {waveInfo.bossSpawned && !waveInfo.bossKilled && (
         <Badge variant="destructive" className="animate-pulse text-base px-4 py-1.5">

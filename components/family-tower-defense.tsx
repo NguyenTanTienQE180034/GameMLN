@@ -43,13 +43,14 @@ import {
   drawDragPreview, // import ham moi
 } from "./game/canvas-renderer"
 import { StatsBar, InstructionsModal, CountdownOverlay, WaveCompleteOverlay } from "./game/game-ui"
-import { TowerSelection, MenuOverlay, QuizOverlay, GameOverOverlay } from "./game/game-ui-parts"
+import { TowerSelection, MenuOverlay, QuizOverlay, GameOverOverlay, UpgradeOverlay } from "./game/game-ui-parts"
 
 export default function FamilyTowerDefense() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [gameState, setGameState] = useState<GameState>("menu")
   const [happiness, setHappiness] = useState(100)
   const [score, setScore] = useState(0)
+  const [coins, setCoins] = useState(0)
   const [towers, setTowers] = useState<Tower[]>([])
   const [enemies, setEnemies] = useState<Enemy[]>([])
   const [projectiles, setProjectiles] = useState<Projectile[]>([])
@@ -74,8 +75,11 @@ export default function FamilyTowerDefense() {
     bossKilled: false,
   })
   const [showWaveComplete, setShowWaveComplete] = useState(false)
+  const [showUpgrade, setShowUpgrade] = useState(false)
+  const [upgradeFilterType, setUpgradeFilterType] = useState<TowerType | null>(null)
+  const [upgradeTargetTowerId, setUpgradeTargetTowerId] = useState<number | null>(null)
 
-  const gameLoopRef = useRef<number>()
+  const gameLoopRef = useRef<number | undefined>(undefined)
   const lastTimeRef = useRef<number>(0)
   const spawnTimerRef = useRef<number>(0)
   const waveTimerRef = useRef<number>(0)
@@ -162,18 +166,23 @@ export default function FamilyTowerDefense() {
     const speedMultiplier = 1 + (wave - 1) * 0.12 // Speed tang 12% moi wave
     const damageMultiplier = 1 + (wave - 1) * 0.25 // Damage tang 25% moi wave
 
+    const isElite = wave >= 2 && Math.random() < 0.12
+    // Elite do damage lower at early waves and scale up with wave number
+    const eliteDamageMul = Math.min(1.8, 0.6 + 0.15 * (wave - 1))
     const newEnemy: Enemy = {
       id: enemyIdRef.current++,
       type,
       x: CANVAS_WIDTH + 30,
       y: row * CELL_SIZE + CELL_SIZE / 2,
       row,
-      hp: info.hp * hpMultiplier,
-      maxHp: info.hp * hpMultiplier,
-      speed: info.speed * speedMultiplier,
-      damage: info.damage * damageMultiplier,
+      hp: (info.hp * hpMultiplier) * (isElite ? 3 : 1),
+      maxHp: (info.hp * hpMultiplier) * (isElite ? 3 : 1),
+      speed: info.speed * speedMultiplier * (isElite ? 0.9 : 1),
+      damage: info.damage * damageMultiplier * (isElite ? eliteDamageMul : 1),
       animFrame: 0,
       attackCooldown: 0,
+      isElite: isElite,
+      coinDrop: isElite ? 1 : 0,
     }
 
     setEnemies((prev) => [...prev, newEnemy])
@@ -370,6 +379,31 @@ export default function FamilyTowerDefense() {
 
       setEnemies((prev) => {
         const updated = prev.map((enemy) => {
+          // Elite enemies can shoot like towers
+          if (enemy.isElite) {
+            const nowCooldown = (enemy.attackCooldown || 0) - deltaTime
+            const targetTower = towers.find((t) => t.row === enemy.row && t.x < enemy.x)
+            if (nowCooldown <= 0 && targetTower) {
+              const enemyProj: Projectile = {
+                id: projectileIdRef.current++,
+                x: enemy.x - 20,
+                y: enemy.y,
+                dirX: -1,
+                dirY: 0,
+                damage: enemy.damage,
+                type: ("equality" as TowerType),
+                speed: 8,
+                trail: [{ x: enemy.x, y: enemy.y }],
+                row: enemy.row,
+                hitEnemies: new Set(),
+                isEnemyShot: true,
+              }
+              setProjectiles((p) => [...p, enemyProj])
+              return { ...enemy, attackCooldown: 1300, animFrame: enemy.animFrame + 1 }
+            }
+            return { ...enemy, attackCooldown: Math.max(0, nowCooldown), animFrame: enemy.animFrame + 1, x: enemy.x - enemy.speed }
+          }
+
           const attackRows = enemy.isBoss && enemy.affectedRows ? enemy.affectedRows : [enemy.row]
 
           const nearbyTower = towers.find(
@@ -481,49 +515,79 @@ export default function FamilyTowerDefense() {
             const newX = proj.x + proj.dirX * proj.speed
             const newY = proj.y + proj.dirY * proj.speed
 
-            setEnemies((currentEnemies) => {
-              let updated = false
-              const newEnemies = currentEnemies.map((enemy) => {
-                const canHit =
-                  enemy.isBoss && enemy.affectedRows ? enemy.affectedRows.includes(proj.row) : enemy.row === proj.row
-
-                if (
-                  canHit &&
-                  !proj.hitEnemies.has(enemy.id) &&
-                  Math.abs(enemy.x - newX) < (enemy.isBoss ? 60 : 30) &&
-                  Math.abs(enemy.y - newY) < (enemy.isBoss ? 80 : 30)
-                ) {
-                  const multiplier = enemy.isBoss ? 1.0 : getDamageMultiplier(proj.type, enemy.type)
-                  const damage = proj.damage * multiplier
-
-                  proj.hitEnemies.add(enemy.id)
-                  updated = true
-
-                  createParticles(enemy.x, enemy.y, TOWER_INFO[proj.type].color, 5)
-
-                  const newHp = enemy.hp - damage
-                  if (newHp <= 0) {
-                    const scoreGain = enemy.isBoss ? 500 * waveInfo.currentWave : 100
-                    setScore((s) => s + scoreGain)
-                    createParticles(enemy.x, enemy.y, enemy.isBoss ? BOSS_INFO.color : ENEMY_INFO[enemy.type].color, 25)
-
-                    if (enemy.isBoss) {
-                      setWaveInfo((prev) => ({ ...prev, bossKilled: true }))
-                      setMessage(`BOSS WAVE ${waveInfo.currentWave} DA BI TIEU DIET!`)
-                      setTimeout(() => {
-                        setShowWaveComplete(true)
-                        setGameState("paused")
-                      }, 1000)
+            // Enemy shot: check towers
+            if (proj.isEnemyShot) {
+              setTowers((currentTowers) => {
+                let hit = false
+                const newTowers = currentTowers
+                  .map((t) => {
+                    if (
+                      t.row === proj.row &&
+                      Math.abs(t.x - newX) < 30 &&
+                      Math.abs(t.y - newY) < 30
+                    ) {
+                      hit = true
+                      createParticles(t.x, t.y, "#EF4444", 6)
+                      return { ...t, hp: t.hp - proj.damage }
                     }
-                  }
+                    return t
+                  })
+                  .filter((t) => t.hp > 0)
 
-                  return { ...enemy, hp: newHp }
-                }
-                return enemy
+                // If hit, we could remove the projectile later by filtering
+                return newTowers
               })
+            } else {
+              // Friendly shot: hit enemies
+              setEnemies((currentEnemies) => {
+                let updated = false
+                const newEnemies = currentEnemies.map((enemy) => {
+                  const canHit =
+                    enemy.isBoss && enemy.affectedRows ? enemy.affectedRows.includes(proj.row) : enemy.row === proj.row
 
-              return updated ? newEnemies.filter((e) => e.hp > 0) : currentEnemies
-            })
+                  if (
+                    canHit &&
+                    !proj.hitEnemies.has(enemy.id) &&
+                    Math.abs(enemy.x - newX) < (enemy.isBoss ? 60 : 30) &&
+                    Math.abs(enemy.y - newY) < (enemy.isBoss ? 80 : 30)
+                  ) {
+                    const multiplier = enemy.isBoss ? 1.0 : getDamageMultiplier(proj.type, enemy.type)
+                    const damage = proj.damage * multiplier
+
+                    proj.hitEnemies.add(enemy.id)
+                    updated = true
+
+                    createParticles(enemy.x, enemy.y, TOWER_INFO[proj.type].color, 5)
+
+                    const newHp = enemy.hp - damage
+                    if (newHp <= 0) {
+                      const scoreGain = enemy.isBoss ? 500 * waveInfo.currentWave : 100
+                      setScore((s) => s + scoreGain)
+                      createParticles(enemy.x, enemy.y, enemy.isBoss ? BOSS_INFO.color : ENEMY_INFO[enemy.type].color, 25)
+
+                      if (enemy.isBoss) {
+                        setWaveInfo((prev) => ({ ...prev, bossKilled: true }))
+                        setMessage(`BOSS WAVE ${waveInfo.currentWave} DA BI TIEU DIET!`)
+                        setTimeout(() => {
+                          setShowWaveComplete(true)
+                          setGameState("paused")
+                        }, 1000)
+                      }
+
+                      // If elite, award coin
+                      if (enemy.isElite && enemy.coinDrop) {
+                        setCoins((c) => c + (enemy.coinDrop || 0))
+                      }
+                    }
+
+                    return { ...enemy, hp: newHp }
+                  }
+                  return enemy
+                })
+
+                return updated ? newEnemies.filter((e) => e.hp > 0) : currentEnemies
+              })
+            }
 
             const newTrail = [...proj.trail, { x: proj.x, y: proj.y }].slice(-12)
 
@@ -648,7 +712,7 @@ export default function FamilyTowerDefense() {
       <div className="flex items-center gap-4 mb-2">
         <div className="flex items-center gap-2">
           <Shield className="w-8 h-8 text-amber-400" />
-          <h1 className="text-2xl md:text-3xl font-bold text-white drop-shadow-lg">Phong Thu Gia Dinh XHCN</h1>
+          <h1 className="text-3xl md:text-4xl font-bold text-white drop-shadow-lg">Phong Thu Gia Dinh XHCN</h1>
         </div>
         <Button
           variant="ghost"
@@ -671,7 +735,7 @@ export default function FamilyTowerDefense() {
       {/* Stats Bar */}
       {/* Hien thi StatsBar khi game khong phai menu, instructions, hoac countdown */}
       {gameState !== "menu" && gameState !== "instructions" && gameState !== "countdown" && (
-        <StatsBar happiness={happiness} score={score} cooldown={cooldown} waveInfo={waveInfo} />
+        <StatsBar happiness={happiness} score={score} coins={coins} cooldown={cooldown} waveInfo={waveInfo} />
       )}
 
       {/* Message */}
@@ -690,6 +754,45 @@ export default function FamilyTowerDefense() {
           onDragOver={handleDragOver}
           onDrop={handleDrop}
           onDragLeave={() => setHighlightedCell(null)}
+          onClick={(e) => {
+            const canvas = canvasRef.current
+            if (!canvas) return
+            const rect = canvas.getBoundingClientRect()
+            const x = e.clientX - rect.left
+            const y = e.clientY - rect.top
+
+            for (const t of towers) {
+              const ux = t.x + 28
+              const uy = t.y - 28
+              const dx = x - ux
+              const dy = y - uy
+              if (dx * dx + dy * dy <= 14 * 14) {
+                setUpgradeTargetTowerId(t.id)
+                setUpgradeFilterType(null)
+                setShowUpgrade(true)
+                return
+              }
+            }
+          }}
+          onMouseMove={(e) => {
+            const canvas = canvasRef.current
+            if (!canvas) return
+            const rect = canvas.getBoundingClientRect()
+            const x = e.clientX - rect.left
+            const y = e.clientY - rect.top
+            let over = false
+            for (const t of towers) {
+              const ux = t.x + 28
+              const uy = t.y - 28
+              const dx = x - ux
+              const dy = y - uy
+              if (dx * dx + dy * dy <= 14 * 14) {
+                over = true
+                break
+              }
+            }
+            canvas.style.cursor = over ? "pointer" : draggingTower ? "copy" : "default"
+          }}
           className={`border-4 border-amber-500 rounded-2xl shadow-2xl ${
             gameState !== "playing" ? "opacity-50" : ""
           } ${draggingTower ? "cursor-copy" : ""}`}
@@ -710,6 +813,58 @@ export default function FamilyTowerDefense() {
         )}
 
         {showWaveComplete && <WaveCompleteOverlay wave={waveInfo.currentWave} onContinue={continueToNextWave} />}
+        {showUpgrade && (
+          <UpgradeOverlay
+            towers={
+              upgradeTargetTowerId != null
+                ? towers.filter((t) => t.id === upgradeTargetTowerId)
+                : upgradeFilterType
+                ? towers.filter((t) => t.type === upgradeFilterType)
+                : towers
+            }
+            coins={coins}
+            onClose={() => {
+              setShowUpgrade(false)
+              setUpgradeFilterType(null)
+              setUpgradeTargetTowerId(null)
+            }}
+            onUpgrade={(towerId, attr) => {
+              if (coins < 4) return
+              setCoins((c) => c - 4)
+              setTowers((prev) =>
+                prev.map((t) => {
+                  if (t.id !== towerId) return t
+                  if (attr === "damage") return { ...t, damage: t.damage + 5 }
+                  if (attr === "hp") return { ...t, maxHp: t.maxHp + 50, hp: t.hp + 50 }
+                  if (attr === "fireRate") return { ...t, fireRate: Math.max(200, Math.floor(t.fireRate * 0.85)) }
+                  return t
+                }),
+              )
+              setMessage("Tru da duoc nang cap!")
+              setTimeout(() => setMessage(""), 2500)
+              setShowUpgrade(false)
+              setUpgradeFilterType(null)
+            }}
+          />
+        )}
+
+        {/* House overlay buttons (absolute, on left house zone) */}
+        <div style={{ position: "absolute", left: 8, top: CANVAS_HEIGHT / 2 - 120, zIndex: 40 }}>
+          <Button
+            onClick={() => {
+              if (coins < 3) return
+              setCoins((c) => c - 3)
+              setHappiness((h) => Math.min(100, Math.round(h + 30)))
+              setMessage("Da su dung 3 xu: Nha hoi phuc 30%")
+              setTimeout(() => setMessage(""), 2500)
+            }}
+            disabled={coins < 3}
+            className={`mb-2 ${coins >= 3 ? "bg-yellow-400 text-black" : "opacity-40"}`}
+          >
+            Hoi 30% (3 xu)
+          </Button>
+          {/* Upgrade moved to per-tower icons; removed house-level Upgrade button */}
+        </div>
       </div>
 
       {/* Tower Selection */}
@@ -719,6 +874,10 @@ export default function FamilyTowerDefense() {
           draggingTower={draggingTower}
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
+          onOpenUpgradeForType={(type) => {
+            setUpgradeFilterType(type)
+            setShowUpgrade(true)
+          }}
         />
       )}
 

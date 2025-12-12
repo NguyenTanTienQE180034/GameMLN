@@ -27,6 +27,8 @@ export interface Enemy {
   animFrame: number
   isBoss?: boolean
   attackCooldown?: number
+  isElite?: boolean
+  coinDrop?: number
   targetTowerId?: number
   affectedRows?: number[]
 }
@@ -43,6 +45,7 @@ export interface Projectile {
   trail: { x: number; y: number }[]
   row: number
   hitEnemies: Set<number>
+  isEnemyShot?: boolean
 }
 
 export interface Particle {

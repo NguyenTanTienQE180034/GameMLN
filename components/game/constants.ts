@@ -2,7 +2,7 @@ import type { TowerType, EnemyType } from "./types"
 
 export const GRID_COLS = 12
 export const GRID_ROWS = 6
-export const CELL_SIZE = 70
+export const CELL_SIZE = 90
 export const CANVAS_WIDTH = GRID_COLS * CELL_SIZE
 export const CANVAS_HEIGHT = GRID_ROWS * CELL_SIZE
 
