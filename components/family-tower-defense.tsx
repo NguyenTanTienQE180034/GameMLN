@@ -1,0 +1,734 @@
+"use client"
+
+import type React from "react"
+import { useState, useEffect, useRef, useCallback } from "react"
+import { Button } from "@/components/ui/button"
+import { Volume2, VolumeX, Shield, HelpCircle } from "lucide-react"
+
+// Import types and constants from new files
+import type {
+  Tower,
+  Enemy,
+  Projectile,
+  Particle,
+  Question,
+  TowerType,
+  EnemyType,
+  GameState,
+  WaveInfo,
+} from "./game/types"
+import {
+  GRID_COLS,
+  GRID_ROWS,
+  CELL_SIZE,
+  CANVAS_WIDTH,
+  CANVAS_HEIGHT,
+  TOWER_INFO,
+  ENEMY_INFO,
+  QUESTIONS,
+  WAVE_DURATION,
+  BOSS_INFO,
+  TOWER_HP,
+} from "./game/constants"
+import { getDamageMultiplier } from "./game/utils"
+import {
+  drawBackground,
+  drawHouseZone,
+  drawGrid,
+  drawHighlightedCell,
+  drawTower,
+  drawEnemy,
+  drawProjectile,
+  drawParticle,
+  drawDragPreview, // import ham moi
+} from "./game/canvas-renderer"
+import { StatsBar, InstructionsModal, CountdownOverlay, WaveCompleteOverlay } from "./game/game-ui"
+import { TowerSelection, MenuOverlay, QuizOverlay, GameOverOverlay } from "./game/game-ui-parts"
+
+export default function FamilyTowerDefense() {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const [gameState, setGameState] = useState<GameState>("menu")
+  const [happiness, setHappiness] = useState(100)
+  const [score, setScore] = useState(0)
+  const [towers, setTowers] = useState<Tower[]>([])
+  const [enemies, setEnemies] = useState<Enemy[]>([])
+  const [projectiles, setProjectiles] = useState<Projectile[]>([])
+  const [particles, setParticles] = useState<Particle[]>([])
+  const [currentQuestion, setCurrentQuestion] = useState<Question | null>(null)
+  const [pendingTowerPos, setPendingTowerPos] = useState<{ col: number; row: number } | null>(null)
+  const [selectedTower, setSelectedTower] = useState<TowerType | null>(null)
+  const [cooldown, setCooldown] = useState(0)
+  const [soundEnabled, setSoundEnabled] = useState(true)
+  const [message, setMessage] = useState("")
+  const [showInstructions, setShowInstructions] = useState(false)
+  const [draggingTower, setDraggingTower] = useState<TowerType | null>(null)
+  const [highlightedCell, setHighlightedCell] = useState<{ col: number; row: number } | null>(null)
+  const [dragPosition, setDragPosition] = useState<{ x: number; y: number } | null>(null)
+
+  const [countdown, setCountdown] = useState(0)
+  const [waveInfo, setWaveInfo] = useState<WaveInfo>({
+    currentWave: 1,
+    waveTimeRemaining: WAVE_DURATION,
+    enemiesKilledThisWave: 0,
+    bossSpawned: false,
+    bossKilled: false,
+  })
+  const [showWaveComplete, setShowWaveComplete] = useState(false)
+
+  const gameLoopRef = useRef<number>()
+  const lastTimeRef = useRef<number>(0)
+  const spawnTimerRef = useRef<number>(0)
+  const waveTimerRef = useRef<number>(0)
+  const towerIdRef = useRef(0)
+  const enemyIdRef = useRef(0)
+  const projectileIdRef = useRef(0)
+  const particleIdRef = useRef(0)
+  const timeRef = useRef(0)
+
+  const createParticles = useCallback((x: number, y: number, color: string, count: number) => {
+    const newParticles: Particle[] = []
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2
+      const speed = 1 + Math.random() * 3
+      newParticles.push({
+        id: particleIdRef.current++,
+        x,
+        y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 30 + Math.random() * 20,
+        maxLife: 50,
+        color,
+        size: 3 + Math.random() * 4,
+      })
+    }
+    setParticles((prev) => [...prev, ...newParticles])
+  }, [])
+
+  const getRandomQuestion = useCallback(() => {
+    const wave = waveInfo.currentWave
+    const difficultyQuestions = wave <= 2 ? QUESTIONS.slice(0, 8) : QUESTIONS
+    return difficultyQuestions[Math.floor(Math.random() * difficultyQuestions.length)]
+  }, [waveInfo.currentWave])
+
+  const spawnBoss = useCallback(() => {
+    const wave = waveInfo.currentWave
+    const centerRow = Math.floor(GRID_ROWS / 2)
+
+    const hpMultiplier = 1 + (wave - 1) * 0.6 // HP tang 60% moi wave
+    const speedMultiplier = 1 + (wave - 1) * 0.15 // Speed tang 15% moi wave
+    const damageMultiplier = 1 + (wave - 1) * 0.4 // Damage tang 40% moi wave
+
+    const newBoss: Enemy = {
+      id: enemyIdRef.current++,
+      type: "violence",
+      x: CANVAS_WIDTH + 80, // Spawn xa hon vi boss lon
+      y: centerRow * CELL_SIZE + CELL_SIZE / 2,
+      row: centerRow,
+      hp: BOSS_INFO.hp * hpMultiplier,
+      maxHp: BOSS_INFO.hp * hpMultiplier,
+      speed: BOSS_INFO.speed * speedMultiplier,
+      damage: BOSS_INFO.damage * damageMultiplier,
+      animFrame: 0,
+      isBoss: true,
+      attackCooldown: 0,
+      affectedRows: [Math.max(0, centerRow - 1), centerRow, Math.min(GRID_ROWS - 1, centerRow + 1)],
+    }
+
+    setEnemies((prev) => [...prev, newBoss])
+    setWaveInfo((prev) => ({ ...prev, bossSpawned: true }))
+    setMessage(`BOSS WAVE ${wave} DA XUAT HIEN!`)
+    setTimeout(() => setMessage(""), 3000)
+  }, [waveInfo.currentWave])
+
+  const spawnEnemy = useCallback(() => {
+    const wave = waveInfo.currentWave
+    const enemyTypes: EnemyType[] = ["addiction", "loose", "irresponsibility"]
+    if (wave >= 2) enemyTypes.push("patriarchy")
+    if (wave >= 3) enemyTypes.push("indifference")
+    if (wave >= 4) enemyTypes.push("violence")
+
+    const type = enemyTypes[Math.floor(Math.random() * enemyTypes.length)]
+    const info = ENEMY_INFO[type]
+
+    let spawnRows = [Math.floor(Math.random() * GRID_ROWS)]
+    if (wave >= 3) {
+      spawnRows = [Math.floor(Math.random() * 3), 3 + Math.floor(Math.random() * 3)]
+    }
+
+    const row = spawnRows[Math.floor(Math.random() * spawnRows.length)]
+
+    const hpMultiplier = 1 + (wave - 1) * 0.3 // HP tang 30% moi wave
+    const speedMultiplier = 1 + (wave - 1) * 0.12 // Speed tang 12% moi wave
+    const damageMultiplier = 1 + (wave - 1) * 0.25 // Damage tang 25% moi wave
+
+    const newEnemy: Enemy = {
+      id: enemyIdRef.current++,
+      type,
+      x: CANVAS_WIDTH + 30,
+      y: row * CELL_SIZE + CELL_SIZE / 2,
+      row,
+      hp: info.hp * hpMultiplier,
+      maxHp: info.hp * hpMultiplier,
+      speed: info.speed * speedMultiplier,
+      damage: info.damage * damageMultiplier,
+      animFrame: 0,
+      attackCooldown: 0,
+    }
+
+    setEnemies((prev) => [...prev, newEnemy])
+  }, [waveInfo.currentWave])
+
+  const handleDragStart = useCallback(
+    (e: React.DragEvent<HTMLDivElement>, type: TowerType) => {
+      if (cooldown > 0) return
+      setDraggingTower(type)
+      e.dataTransfer.effectAllowed = "move"
+      e.dataTransfer.setData("tower", type)
+    },
+    [cooldown],
+  )
+
+  const handleDragOver = useCallback(
+    (e: React.DragEvent<HTMLCanvasElement>) => {
+      e.preventDefault()
+      const canvas = canvasRef.current
+      if (!canvas) return
+
+      const rect = canvas.getBoundingClientRect()
+      const x = e.clientX - rect.left
+      const y = e.clientY - rect.top
+
+      // Luu vi tri chuot de ve preview
+      setDragPosition({ x, y })
+
+      const col = Math.floor(x / CELL_SIZE)
+      const row = Math.floor(y / CELL_SIZE)
+
+      if (col >= 2 && col < GRID_COLS && row >= 0 && row < GRID_ROWS) {
+        const occupied = towers.some((t) => t.col === col && t.row === row)
+        if (!occupied) {
+          setHighlightedCell({ col, row })
+        } else {
+          setHighlightedCell(null)
+        }
+      } else {
+        setHighlightedCell(null)
+      }
+    },
+    [towers],
+  )
+
+  const handleDragEnd = useCallback(() => {
+    setDraggingTower(null)
+    setHighlightedCell(null)
+    setDragPosition(null)
+  }, [])
+
+  const handleDrop = useCallback(
+    (e: React.DragEvent<HTMLCanvasElement>) => {
+      e.preventDefault()
+      const towerType = e.dataTransfer.getData("tower") as TowerType
+      if (!towerType || cooldown > 0) {
+        setDraggingTower(null)
+        setHighlightedCell(null)
+        setDragPosition(null)
+        return
+      }
+
+      const canvas = canvasRef.current
+      if (!canvas) return
+
+      const rect = canvas.getBoundingClientRect()
+      const x = e.clientX - rect.left
+      const y = e.clientY - rect.top
+
+      const col = Math.floor(x / CELL_SIZE)
+      const row = Math.floor(y / CELL_SIZE)
+
+      if (col < 2 || col >= GRID_COLS || row < 0 || row >= GRID_ROWS) {
+        setDraggingTower(null)
+        setHighlightedCell(null)
+        setDragPosition(null)
+        return
+      }
+      if (towers.some((t) => t.col === col && t.row === row)) {
+        setDraggingTower(null)
+        setHighlightedCell(null)
+        setDragPosition(null)
+        return
+      }
+
+      setPendingTowerPos({ col, row })
+      setSelectedTower(towerType)
+      setCurrentQuestion(getRandomQuestion())
+      setGameState("quiz")
+      setDraggingTower(null)
+      setHighlightedCell(null)
+      setDragPosition(null)
+    },
+    [cooldown, towers, getRandomQuestion],
+  )
+
+  const handleAnswer = useCallback(
+    (index: number) => {
+      if (!currentQuestion || !pendingTowerPos || !selectedTower) return
+
+      if (index === currentQuestion.correct) {
+        const newTower: Tower = {
+          id: towerIdRef.current++,
+          type: selectedTower,
+          x: pendingTowerPos.col * CELL_SIZE + CELL_SIZE / 2,
+          y: pendingTowerPos.row * CELL_SIZE + CELL_SIZE / 2,
+          col: pendingTowerPos.col,
+          row: pendingTowerPos.row,
+          lastShot: 0,
+          angle: 0,
+          hp: TOWER_HP,
+          maxHp: TOWER_HP,
+          ...TOWER_INFO[selectedTower],
+        }
+        setTowers((prev) => [...prev, newTower])
+        setScore((prev) => prev + 50)
+        setMessage("Chinh xac! Tru da duoc dat!")
+        createParticles(newTower.x, newTower.y, TOWER_INFO[selectedTower].color, 15)
+      } else {
+        setHappiness((prev) => Math.max(0, prev - 5))
+        setCooldown(5)
+        setMessage("Sai roi! Doi 5 giay de thu lai!")
+      }
+
+      setCurrentQuestion(null)
+      setPendingTowerPos(null)
+      setSelectedTower(null)
+      setGameState("playing")
+
+      setTimeout(() => setMessage(""), 3000)
+    },
+    [currentQuestion, pendingTowerPos, selectedTower, createParticles],
+  )
+
+  useEffect(() => {
+    if (gameState !== "countdown") return
+
+    if (countdown > 0) {
+      const timer = setTimeout(() => {
+        setCountdown(countdown - 1)
+      }, 1000)
+      return () => clearTimeout(timer)
+    } else {
+      setGameState("playing")
+    }
+  }, [gameState, countdown])
+
+  // Game loop - cap nhat boss tan cong nhieu row
+  useEffect(() => {
+    if (gameState !== "playing") return
+
+    const gameLoop = (timestamp: number) => {
+      const deltaTime = timestamp - lastTimeRef.current
+      lastTimeRef.current = timestamp
+      timeRef.current = timestamp
+
+      waveTimerRef.current += deltaTime
+      if (waveTimerRef.current >= 1000) {
+        waveTimerRef.current = 0
+        setWaveInfo((prev) => {
+          const newTimeRemaining = prev.waveTimeRemaining - 1
+
+          // Het thoi gian wave -> spawn boss neu chua spawn
+          if (newTimeRemaining <= 0 && !prev.bossSpawned) {
+            spawnBoss()
+          }
+
+          return { ...prev, waveTimeRemaining: Math.max(0, newTimeRemaining) }
+        })
+      }
+
+      spawnTimerRef.current += deltaTime
+      const wave = waveInfo.currentWave
+      const spawnInterval = Math.max(2500 - wave * 300, 800) // Nhanh hon theo wave
+
+      // Chi spawn neu chua het thoi gian wave
+      if (spawnTimerRef.current >= spawnInterval && waveInfo.waveTimeRemaining > 0) {
+        spawnEnemy()
+        spawnTimerRef.current = 0
+      }
+
+      // Update particles
+      setParticles((prev) =>
+        prev
+          .map((p) => ({
+            ...p,
+            x: p.x + p.vx,
+            y: p.y + p.vy,
+            vy: p.vy + 0.1,
+            life: p.life - 1,
+          }))
+          .filter((p) => p.life > 0),
+      )
+
+      setEnemies((prev) => {
+        const updated = prev.map((enemy) => {
+          const attackRows = enemy.isBoss && enemy.affectedRows ? enemy.affectedRows : [enemy.row]
+
+          const nearbyTower = towers.find(
+            (t) => attackRows.includes(t.row) && Math.abs(t.x - enemy.x) < (enemy.isBoss ? BOSS_INFO.attackRange : 50),
+          )
+
+          if (nearbyTower && enemy.x <= nearbyTower.x + (enemy.isBoss ? 80 : 50)) {
+            const newCooldown = (enemy.attackCooldown || 0) - deltaTime
+
+            if (newCooldown <= 0) {
+              if (enemy.isBoss) {
+                setTowers((currentTowers) =>
+                  currentTowers
+                    .map((t) => {
+                      if (attackRows.includes(t.row) && Math.abs(t.x - enemy.x) < BOSS_INFO.attackRange) {
+                        createParticles(t.x, t.y, "#EF4444", 8)
+                        return { ...t, hp: t.hp - enemy.damage }
+                      }
+                      return t
+                    })
+                    .filter((t) => t.hp > 0),
+                )
+              } else {
+                setTowers((currentTowers) =>
+                  currentTowers
+                    .map((t) => (t.id === nearbyTower.id ? { ...t, hp: t.hp - enemy.damage } : t))
+                    .filter((t) => t.hp > 0),
+                )
+                createParticles(nearbyTower.x, nearbyTower.y, "#EF4444", 8)
+              }
+
+              return {
+                ...enemy,
+                attackCooldown: enemy.isBoss ? BOSS_INFO.attackCooldown : 1500,
+                animFrame: enemy.animFrame + 1,
+              }
+            }
+
+            return {
+              ...enemy,
+              attackCooldown: newCooldown,
+              animFrame: enemy.animFrame + 1,
+            }
+          }
+
+          // Di chuyen binh thuong
+          return {
+            ...enemy,
+            x: enemy.x - enemy.speed,
+            animFrame: enemy.animFrame + 1,
+          }
+        })
+
+        const reached = updated.filter((e) => e.x <= CELL_SIZE)
+        if (reached.length > 0) {
+          const totalDamage = reached.reduce((sum, e) => sum + e.damage, 0)
+          setHappiness((h) => Math.max(0, h - totalDamage))
+        }
+
+        return updated.filter((e) => e.x > CELL_SIZE && e.hp > 0)
+      })
+
+      // Update towers - ban dan
+      setTowers((prev) => {
+        const now = Date.now()
+        return prev.map((tower) => {
+          const towerRow = Math.floor(tower.y / CELL_SIZE)
+          const target = enemies.find((e) => {
+            if (e.isBoss && e.affectedRows) {
+              return e.affectedRows.includes(towerRow) && e.x > tower.x
+            }
+            return e.row === towerRow && e.x > tower.x
+          })
+
+          let newAngle = tower.angle
+          if (target) {
+            newAngle = 0
+          }
+
+          if (now - tower.lastShot < tower.fireRate) {
+            return { ...tower, angle: newAngle }
+          }
+
+          if (target) {
+            const newProjectile: Projectile = {
+              id: projectileIdRef.current++,
+              x: tower.x + 20,
+              y: tower.y,
+              dirX: 1,
+              dirY: 0,
+              damage: tower.damage,
+              type: tower.type,
+              speed: 10,
+              trail: [{ x: tower.x, y: tower.y }],
+              row: towerRow,
+              hitEnemies: new Set(),
+            }
+            setProjectiles((p) => [...p, newProjectile])
+            return { ...tower, lastShot: now, angle: newAngle }
+          }
+          return { ...tower, angle: newAngle }
+        })
+      })
+
+      // Update projectiles
+      setProjectiles((prev) => {
+        return prev
+          .map((proj) => {
+            const newX = proj.x + proj.dirX * proj.speed
+            const newY = proj.y + proj.dirY * proj.speed
+
+            setEnemies((currentEnemies) => {
+              let updated = false
+              const newEnemies = currentEnemies.map((enemy) => {
+                const canHit =
+                  enemy.isBoss && enemy.affectedRows ? enemy.affectedRows.includes(proj.row) : enemy.row === proj.row
+
+                if (
+                  canHit &&
+                  !proj.hitEnemies.has(enemy.id) &&
+                  Math.abs(enemy.x - newX) < (enemy.isBoss ? 60 : 30) &&
+                  Math.abs(enemy.y - newY) < (enemy.isBoss ? 80 : 30)
+                ) {
+                  const multiplier = enemy.isBoss ? 1.0 : getDamageMultiplier(proj.type, enemy.type)
+                  const damage = proj.damage * multiplier
+
+                  proj.hitEnemies.add(enemy.id)
+                  updated = true
+
+                  createParticles(enemy.x, enemy.y, TOWER_INFO[proj.type].color, 5)
+
+                  const newHp = enemy.hp - damage
+                  if (newHp <= 0) {
+                    const scoreGain = enemy.isBoss ? 500 * waveInfo.currentWave : 100
+                    setScore((s) => s + scoreGain)
+                    createParticles(enemy.x, enemy.y, enemy.isBoss ? BOSS_INFO.color : ENEMY_INFO[enemy.type].color, 25)
+
+                    if (enemy.isBoss) {
+                      setWaveInfo((prev) => ({ ...prev, bossKilled: true }))
+                      setMessage(`BOSS WAVE ${waveInfo.currentWave} DA BI TIEU DIET!`)
+                      setTimeout(() => {
+                        setShowWaveComplete(true)
+                        setGameState("paused")
+                      }, 1000)
+                    }
+                  }
+
+                  return { ...enemy, hp: newHp }
+                }
+                return enemy
+              })
+
+              return updated ? newEnemies.filter((e) => e.hp > 0) : currentEnemies
+            })
+
+            const newTrail = [...proj.trail, { x: proj.x, y: proj.y }].slice(-12)
+
+            return {
+              ...proj,
+              x: newX,
+              y: newY,
+              trail: newTrail,
+            }
+          })
+          .filter((p) => p.x > 0 && p.x < CANVAS_WIDTH + 50)
+      })
+
+      if (happiness <= 0) {
+        setGameState("gameover")
+        return
+      }
+
+      gameLoopRef.current = requestAnimationFrame(gameLoop)
+    }
+
+    gameLoopRef.current = requestAnimationFrame(gameLoop)
+
+    return () => {
+      if (gameLoopRef.current) {
+        cancelAnimationFrame(gameLoopRef.current)
+      }
+    }
+  }, [gameState, enemies, towers, spawnEnemy, spawnBoss, happiness, createParticles, waveInfo])
+
+  // Cooldown timer
+  useEffect(() => {
+    if (cooldown <= 0) return
+    const timer = setInterval(() => {
+      setCooldown((c) => Math.max(0, c - 1))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [cooldown])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return
+
+    ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)
+
+    drawBackground(ctx)
+    drawHouseZone(ctx)
+
+    if (highlightedCell && gameState === "playing") {
+      drawHighlightedCell(ctx, highlightedCell)
+    }
+
+    drawGrid(ctx)
+
+    towers.forEach((tower) => drawTower(ctx, tower, timeRef.current))
+    enemies.forEach((enemy) => drawEnemy(ctx, enemy, timeRef.current))
+    projectiles.forEach((proj) => drawProjectile(ctx, proj))
+    particles.forEach((particle) => drawParticle(ctx, particle))
+
+    if (draggingTower && dragPosition) {
+      drawDragPreview(ctx, draggingTower, dragPosition.x, dragPosition.y)
+    }
+  }, [towers, enemies, projectiles, particles, highlightedCell, gameState, draggingTower, dragPosition])
+
+  const resetGame = useCallback(() => {
+    setHappiness(100)
+    setScore(0)
+    setTowers([])
+    setEnemies([])
+    setProjectiles([])
+    setParticles([])
+    setSelectedTower(null)
+    setCooldown(0)
+    setMessage("")
+    setDraggingTower(null)
+    setHighlightedCell(null)
+    setWaveInfo({
+      // Reset wave info
+      currentWave: 1,
+      waveTimeRemaining: WAVE_DURATION,
+      enemiesKilledThisWave: 0,
+      bossSpawned: false,
+      bossKilled: false,
+    })
+    setShowWaveComplete(false) // Reset wave complete state
+    towerIdRef.current = 0
+    enemyIdRef.current = 0
+    projectileIdRef.current = 0
+    particleIdRef.current = 0
+    spawnTimerRef.current = 0
+    waveTimerRef.current = 0 // Reset wave timer ref
+  }, [])
+
+  const startGame = useCallback(() => {
+    resetGame()
+    setCountdown(3)
+    setGameState("countdown")
+  }, [resetGame])
+
+  const continueToNextWave = useCallback(() => {
+    setShowWaveComplete(false)
+    setEnemies([])
+    setProjectiles([])
+    setWaveInfo((prev) => ({
+      currentWave: prev.currentWave + 1,
+      waveTimeRemaining: WAVE_DURATION,
+      enemiesKilledThisWave: 0,
+      bossSpawned: false,
+      bossKilled: false,
+    }))
+    spawnTimerRef.current = 0
+    waveTimerRef.current = 0
+    setCountdown(3)
+    setGameState("countdown")
+  }, [])
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-emerald-900 via-emerald-800 to-teal-900 flex flex-col items-center gap-4 p-4">
+      {/* Header */}
+      <div className="flex items-center gap-4 mb-2">
+        <div className="flex items-center gap-2">
+          <Shield className="w-8 h-8 text-amber-400" />
+          <h1 className="text-2xl md:text-3xl font-bold text-white drop-shadow-lg">Phong Thu Gia Dinh XHCN</h1>
+        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={() => setSoundEnabled(!soundEnabled)}
+          className="bg-white/10 hover:bg-white/20 text-white"
+        >
+          {soundEnabled ? <Volume2 /> : <VolumeX />}
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={() => setShowInstructions(true)}
+          className="bg-white/10 hover:bg-white/20 text-white"
+        >
+          <HelpCircle />
+        </Button>
+      </div>
+
+      {/* Stats Bar */}
+      {/* Hien thi StatsBar khi game khong phai menu, instructions, hoac countdown */}
+      {gameState !== "menu" && gameState !== "instructions" && gameState !== "countdown" && (
+        <StatsBar happiness={happiness} score={score} cooldown={cooldown} waveInfo={waveInfo} />
+      )}
+
+      {/* Message */}
+      {message && (
+        <div className="bg-gradient-to-r from-amber-100 to-yellow-100 border-2 border-amber-400 rounded-xl px-6 py-3 text-amber-800 font-bold shadow-lg animate-bounce">
+          {message}
+        </div>
+      )}
+
+      {/* Game Canvas */}
+      <div className="relative">
+        <canvas
+          ref={canvasRef}
+          width={CANVAS_WIDTH}
+          height={CANVAS_HEIGHT}
+          onDragOver={handleDragOver}
+          onDrop={handleDrop}
+          onDragLeave={() => setHighlightedCell(null)}
+          className={`border-4 border-amber-500 rounded-2xl shadow-2xl ${
+            gameState !== "playing" ? "opacity-50" : ""
+          } ${draggingTower ? "cursor-copy" : ""}`}
+          style={{ boxShadow: "0 0 40px rgba(245, 158, 11, 0.3)" }}
+        />
+
+        {gameState === "menu" && (
+          <MenuOverlay onStart={startGame} onShowInstructions={() => setShowInstructions(true)} />
+        )}
+
+        {gameState === "countdown" && <CountdownOverlay count={countdown} />}
+
+        {gameState === "quiz" && currentQuestion && <QuizOverlay question={currentQuestion} onAnswer={handleAnswer} />}
+
+        {/* Them wave va score vao GameOverOverlay */}
+        {gameState === "gameover" && (
+          <GameOverOverlay score={score} wave={waveInfo.currentWave} onRestart={startGame} />
+        )}
+
+        {showWaveComplete && <WaveCompleteOverlay wave={waveInfo.currentWave} onContinue={continueToNextWave} />}
+      </div>
+
+      {/* Tower Selection */}
+      {gameState === "playing" && (
+        <TowerSelection
+          cooldown={cooldown}
+          draggingTower={draggingTower}
+          onDragStart={handleDragStart}
+          onDragEnd={handleDragEnd}
+        />
+      )}
+
+      {/* Instructions Modal */}
+      <InstructionsModal
+        isOpen={showInstructions}
+        gameState={gameState}
+        onClose={() => setShowInstructions(false)}
+        onStart={startGame}
+      />
+    </div>
+  )
+}
